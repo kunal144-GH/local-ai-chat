@@ -49,10 +49,11 @@ To build a single-file Windows executable, install the build dependencies with `
 
 ## macOS app
 
-Download a macOS build from [GitHub Releases](https://github.com/kunal144-GH/local-ai-chat/releases):
+Download a platform build from [GitHub Releases](https://github.com/kunal144-GH/local-ai-chat/releases):
 
-- `Local AI Chat-macOS-arm64.zip` is for Apple silicon Macs.
-- `Local AI Chat-macOS-x86_64.zip` is for Intel Macs.
+- `Local.AI.Chat.exe` is for Windows.
+- `Local.AI.Chat-macOS-arm64.zip` is for Apple silicon Macs.
+- `Local.AI.Chat-macOS-x86_64.zip` is for Intel Macs.
 
 Unzip the download and move **Local AI Chat.app** to Applications. These builds are not code-signed or notarized; the first launch may require Control-clicking the app and choosing **Open**. Ollama requires macOS 14 or newer and must be installed separately.
 
