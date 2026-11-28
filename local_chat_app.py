@@ -20,15 +20,25 @@ import urllib.request
 import uuid
 import wave
 import webbrowser
-import winsound
 import tkinter as tk
 from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import platform_support
 from chat_history import ChatHistoryError, ChatHistoryRepository, ChatHistoryStore
 from ollama_service import OllamaClient, OllamaGateway
+from flat_button import FlatButton
+from platform_support import DEFAULT_OFFLINE_VOICE_LABEL, IS_MACOS, IS_WINDOWS
 from spelling_service import OfflineSpellChecker
+
+if IS_WINDOWS:
+    import winsound
+else:
+    winsound = None
+
+# tk.Button ignores colours on macOS, so use a label-based button there.
+AppButton = FlatButton if IS_MACOS else tk.Button
 
 
 UI_FONT_FAMILY = "JetBrains Mono"
@@ -72,7 +82,7 @@ CONTEXT_MAX_K = 128
 CONTEXT_STEP_K = 4
 APP_USER_MODEL_ID = "LocalAIChat.Desktop"
 APP_VERSION = "0.0.1"
-OLLAMA_WINDOWS_DOWNLOAD_URL = "https://ollama.com/download/windows"
+OLLAMA_DOWNLOAD_URL = platform_support.OLLAMA_DOWNLOAD_URL
 RECOMMENDED_OLLAMA_MODELS = (
     ("qwen2.5:0.5b", 2, 0.4),
     ("qwen2.5:1.5b", 4, 1.0),
@@ -81,6 +91,23 @@ RECOMMENDED_OLLAMA_MODELS = (
     ("qwen2.5:14b", 20, 9.0),
 )
 _GPU_MEMORY_CACHE = {"checked_at": 0.0, "status": None}
+_MEMORY_CACHE = {"checked_at": -10.0, "status": {"total": None, "available": None}}
+_MAC_SLIDER_TICK_INTERVAL = 0.08
+# Tk reports the secondary (right) mouse button as Button-2 on macOS.
+CONTEXT_MENU_SEQUENCES = (
+    ("<Button-2>", "<Control-Button-1>") if IS_MACOS else ("<Button-3>",)
+)
+
+
+def _wheel_units(delta):
+    """Convert a Tk <MouseWheel> delta to scroll units.
+
+    Windows reports multiples of 120. Tk on macOS can report small deltas
+    (one per notch or trackpad step), which are already in scroll units.
+    """
+    if IS_MACOS and abs(delta) < 120:
+        return float(-delta)
+    return -delta / 120.0
 
 
 class _WaveFormatEx(ctypes.Structure):
@@ -244,6 +271,12 @@ class _SliderTickPlayer:
 
 
 def get_system_memory_status():
+    if IS_MACOS:
+        now = time.monotonic()
+        if now - _MEMORY_CACHE["checked_at"] >= 2:
+            _MEMORY_CACHE["status"] = platform_support.macos_memory_status()
+            _MEMORY_CACHE["checked_at"] = now
+        return dict(_MEMORY_CACHE["status"])
     if os.name == "nt":
         class MemoryStatus(ctypes.Structure):
             _fields_ = [
@@ -567,7 +600,11 @@ class _DuckDuckGoResultsParser(HTMLParser):
 
 
 def _register_private_ui_font():
-    """Make the bundled font available to this process on Windows only."""
+    """Make the bundled font available to this process (Windows and macOS)."""
+    if IS_MACOS:
+        return UI_FONT_PATH.is_file() and platform_support.register_font_macos(
+            UI_FONT_PATH
+        )
     if os.name != "nt" or not UI_FONT_PATH.is_file():
         return False
     try:
@@ -687,6 +724,7 @@ class LocalChatApp:
         self._last_context_tick_units = 16
         self._slider_tick_player = None
         self._slider_tick_player_failed = False
+        self._last_mac_tick = 0.0
         self._context_programmatic = False
         self._context_user_changed_since_model_selection = False
         self.ui_queue: queue.Queue = queue.Queue()
@@ -700,7 +738,7 @@ class LocalChatApp:
         self.dictation_stop = None
         self.voice_mode = None
         self.voice_session_id = None
-        self.offline_voice_ids = {"Windows default (offline)": ""}
+        self.offline_voice_ids = {DEFAULT_OFFLINE_VOICE_LABEL: ""}
         self.speech_busy = False
         self.speech_session_id = None
         self.speech_cancel_event = None
@@ -720,7 +758,7 @@ class LocalChatApp:
         self.model_load_pending = False
         self.model_download_name = None
 
-        app_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "LocalAIChat"
+        app_data = platform_support.app_data_dir()
         self.history_path = app_data / "chats.json"
         self.history_store = (
             history_store
@@ -758,7 +796,7 @@ class LocalChatApp:
         self._play_sound_effect("click")
 
     def _bind_button_sounds(self, widget):
-        if isinstance(widget, (tk.Button, ttk.Button)):
+        if isinstance(widget, (tk.Button, ttk.Button, FlatButton)):
             for sequence in (
                 "<ButtonPress-1>",
                 "<KeyPress-space>",
@@ -769,6 +807,9 @@ class LocalChatApp:
             self._bind_button_sounds(child)
 
     def _initialize_slider_tick_player(self):
+        if not IS_WINDOWS:
+            self._slider_tick_player_failed = True
+            return
         sound_path = Path(__file__).parent / "assets" / "slider_tick.wav"
         if not sound_path.is_file():
             self._slider_tick_player_failed = True
@@ -781,6 +822,13 @@ class LocalChatApp:
     def _play_slider_tick(self):
         sound_path = Path(__file__).parent / "assets" / "slider_tick.wav"
         if not sound_path.is_file():
+            return
+        if not IS_WINDOWS:
+            now = time.monotonic()
+            if now - self._last_mac_tick < _MAC_SLIDER_TICK_INTERVAL:
+                return
+            self._last_mac_tick = now
+            platform_support.play_sound_file(sound_path)
             return
         if self._slider_tick_player and self._slider_tick_player.play():
             return
@@ -808,6 +856,9 @@ class LocalChatApp:
             return
         sound_path = Path(__file__).parent / "assets" / file_name
         if not sound_path.is_file():
+            return
+        if not IS_WINDOWS:
+            platform_support.play_sound_file(sound_path)
             return
         flags = winsound.SND_FILENAME | winsound.SND_ASYNC
         try:
@@ -918,7 +969,7 @@ class LocalChatApp:
             bg=COLORS["sidebar"],
         ).pack(anchor=tk.W, pady=(1, 0))
 
-        self.new_chat_button = tk.Button(
+        self.new_chat_button = AppButton(
             self.sidebar,
             text="+   New chat",
             command=self._new_chat,
@@ -996,7 +1047,7 @@ class LocalChatApp:
             anchor=tk.W,
         )
         self.workspace_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Button(
+        AppButton(
             workspace_row,
             text="Change",
             command=self._pick_workspace,
@@ -1056,7 +1107,7 @@ class LocalChatApp:
         model_picker.pack(side=tk.LEFT)
         model_row = tk.Frame(model_picker, bg=COLORS["surface"])
         model_row.pack(anchor=tk.E)
-        self.load_model_button = tk.Button(
+        self.load_model_button = AppButton(
             model_row,
             text="Load",
             command=self._load_selected_model,
@@ -1162,7 +1213,7 @@ class LocalChatApp:
             bg=COLORS["surface"],
         )
         self.context_ram_label.pack(anchor=tk.E)
-        self.summary_button = tk.Button(
+        self.summary_button = AppButton(
             controls,
             text="Summary ↓",
             command=self._summarize_conversation,
@@ -1179,7 +1230,7 @@ class LocalChatApp:
             state=tk.DISABLED,
         )
         self.summary_button.pack(side=tk.LEFT, padx=(8, 0), anchor=tk.CENTER)
-        self.refresh_models_button = tk.Button(
+        self.refresh_models_button = AppButton(
             controls,
             text="↻",
             command=self._refresh_models,
@@ -1194,7 +1245,7 @@ class LocalChatApp:
             cursor="hand2",
         )
         self.refresh_models_button.pack(side=tk.LEFT, padx=(3, 0), anchor=tk.CENTER)
-        self.start_server_button = tk.Button(
+        self.start_server_button = AppButton(
             controls,
             text="Start Ollama",
             command=self._start_ollama,
@@ -1253,7 +1304,7 @@ class LocalChatApp:
             bg=COLORS["window"],
         )
         self.attachment_label.pack(side=tk.LEFT)
-        self.remove_attachment_button = tk.Button(
+        self.remove_attachment_button = AppButton(
             self.attachment_row,
             text="×",
             command=self._remove_attachment,
@@ -1301,13 +1352,14 @@ class LocalChatApp:
         self.input_entry.bind(
             "<<Modified>>", self._schedule_spelling_check, add="+"
         )
-        self.input_entry.bind(
-            "<Button-3>", self._show_composer_context_menu, add="+"
-        )
+        for sequence in CONTEXT_MENU_SEQUENCES:
+            self.input_entry.bind(
+                sequence, self._show_composer_context_menu, add="+"
+            )
 
         actions = tk.Frame(composer, bg=COLORS["surface"])
         actions.pack(fill=tk.X, pady=(7, 0))
-        self.emoji_button = tk.Button(
+        self.emoji_button = AppButton(
             actions,
             text="😊  Emoji",
             command=self._show_emoji_picker,
@@ -1322,7 +1374,7 @@ class LocalChatApp:
         )
         self.emoji_button.pack(side=tk.LEFT, padx=(0, 4))
 
-        self.attach_button = tk.Button(
+        self.attach_button = AppButton(
             actions,
             text="＋  Attach file",
             command=self._attach_file,
@@ -1337,7 +1389,7 @@ class LocalChatApp:
         )
         self.attach_button.pack(side=tk.LEFT)
         self.web_search_var = tk.BooleanVar(value=False)
-        self.web_search_button = tk.Button(
+        self.web_search_button = AppButton(
             self.attachment_row,
             text="Web search: Off",
             command=self._toggle_web_search,
@@ -1352,7 +1404,7 @@ class LocalChatApp:
             cursor="hand2",
         )
         self.web_search_button.pack(side=tk.RIGHT, padx=(8, 0))
-        self.dictate_button = tk.Button(
+        self.dictate_button = AppButton(
             actions,
             text="◉  Dictate",
             command=self._toggle_dictation,
@@ -1365,8 +1417,10 @@ class LocalChatApp:
             bd=0,
             cursor="hand2",
         )
-        self.dictate_button.pack(side=tk.LEFT, padx=(15, 0))
-        self.voice_chat_button = tk.Button(
+        if IS_WINDOWS:
+            # macOS has built-in dictation (press Fn twice) in any text field.
+            self.dictate_button.pack(side=tk.LEFT, padx=(15, 0))
+        self.voice_chat_button = AppButton(
             actions,
             text="◉  Voice chat",
             command=self._launch_wispr_flow,
@@ -1387,11 +1441,11 @@ class LocalChatApp:
             fg=COLORS["muted"],
             bg=COLORS["surface"],
         ).pack(side=tk.LEFT, padx=(14, 5))
-        self.voice_var = tk.StringVar(value="Windows default (offline)")
+        self.voice_var = tk.StringVar(value=DEFAULT_OFFLINE_VOICE_LABEL)
         self.voice_box = ttk.Combobox(
             actions,
             textvariable=self.voice_var,
-            values=["Windows default (offline)", *ONLINE_VOICES.keys()],
+            values=[DEFAULT_OFFLINE_VOICE_LABEL, *ONLINE_VOICES.keys()],
             state="readonly",
             width=32,
             style="Local.TCombobox",
@@ -1413,7 +1467,7 @@ class LocalChatApp:
             cursor="hand2",
         )
         self.auto_speak_check.pack(side=tk.LEFT, padx=(9, 0))
-        self.send_button = tk.Button(
+        self.send_button = AppButton(
             actions,
             text="Send  ↑",
             command=self._send_message,
@@ -1508,7 +1562,7 @@ class LocalChatApp:
             row_background = COLORS["active"] if active else COLORS["sidebar"]
             row = tk.Frame(self.history_frame, bg=row_background)
             row.pack(fill=tk.X, pady=2, padx=2)
-            item = tk.Button(
+            item = AppButton(
                 row,
                 text=chat["title"] or "New chat",
                 command=lambda chat_id=chat["id"]: self._select_chat(chat_id),
@@ -1527,7 +1581,7 @@ class LocalChatApp:
                 cursor="hand2",
             )
             item.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-            delete_button = tk.Button(
+            delete_button = AppButton(
                 row,
                 text="×",
                 command=lambda chat_id=chat["id"]: self._delete_chat(chat_id),
@@ -1672,7 +1726,7 @@ class LocalChatApp:
         cards.pack()
         for index, (title, prompt) in enumerate(suggestions):
             row, column = divmod(index, 2)
-            card = tk.Button(
+            card = AppButton(
                 cards,
                 text=f"{title}\n{prompt}",
                 command=lambda value=prompt: self._send_message(value),
@@ -1733,7 +1787,7 @@ class LocalChatApp:
                 working_tag.pack(side=tk.LEFT, padx=(8, 0))
         speak_button = None
         if not is_user:
-            copy_button = tk.Button(
+            copy_button = AppButton(
                 header,
                 text="Copy",
                 command=lambda value=content: self._copy_text(value),
@@ -1747,7 +1801,7 @@ class LocalChatApp:
                 cursor="hand2",
             )
             copy_button.pack(side=tk.RIGHT)
-            speak_button = tk.Button(
+            speak_button = AppButton(
                 header,
                 text="🔊",
                 command=lambda value=content: self._speak_response(value),
@@ -1803,13 +1857,14 @@ class LocalChatApp:
             "role": role,
         }
         self._update_message_widget(widget, content)
-        text_widget.bind(
-            "<Button-3>",
-            lambda event, target=text_widget: self._show_message_context_menu(
-                event, target
-            ),
-            add="+",
-        )
+        for sequence in CONTEXT_MENU_SEQUENCES:
+            text_widget.bind(
+                sequence,
+                lambda event, target=text_widget: self._show_message_context_menu(
+                    event, target
+                ),
+                add="+",
+            )
         self._bind_chat_mousewheel(row)
         self._bind_button_sounds(row)
         return widget
@@ -1908,7 +1963,7 @@ class LocalChatApp:
             units = 1
         else:
             delta = getattr(event, "delta", 0)
-            self._mousewheel_remainder += -delta / 120.0
+            self._mousewheel_remainder += _wheel_units(delta)
             units = int(self._mousewheel_remainder)
             self._mousewheel_remainder -= units
         if units:
@@ -2251,7 +2306,7 @@ class LocalChatApp:
             cols = 10
             for idx, em in enumerate(emojis):
                 row, col = divmod(idx, cols)
-                btn = tk.Button(
+                btn = AppButton(
                     inner,
                     text=em,
                     font=("Segoe UI Emoji", 18),
@@ -2275,7 +2330,7 @@ class LocalChatApp:
 
             canvas.bind("<Configure>", _on_resize)
             inner.bind("<Configure>", _on_frame)
-            canvas.bind_all("<MouseWheel>", lambda e, c=canvas: c.yview_scroll(-1 * (e.delta // 120), "units"))
+            canvas.bind_all("<MouseWheel>", lambda e, c=canvas: c.yview_scroll(int(_wheel_units(e.delta)), "units"))
 
         # Tooltip label showing full category name
         tip_var = tk.StringVar(value="Pick a category tab above")
@@ -2731,7 +2786,7 @@ class LocalChatApp:
                     self.offline_voice_ids = (
                         dict(voices)
                         if voices
-                        else {"Windows default (offline)": ""}
+                        else {DEFAULT_OFFLINE_VOICE_LABEL: ""}
                     )
                     selected = self.voice_var.get()
                     choices = [*self.offline_voice_ids, *ONLINE_VOICES]
@@ -3059,6 +3114,15 @@ class LocalChatApp:
         self.ui_queue.put(("model_context", model_name, runtime_info))
 
     def _load_offline_voices_worker(self):
+        if IS_MACOS:
+            voices = platform_support.list_macos_voices()
+            if voices:
+                voices = [(DEFAULT_OFFLINE_VOICE_LABEL, ""), *voices]
+            self.ui_queue.put(("offline_voices", voices))
+            return
+        if not IS_WINDOWS:
+            self.ui_queue.put(("offline_voices", []))
+            return
         try:
             script = (
                 "$ErrorActionPreference='Stop'; "
@@ -3200,17 +3264,51 @@ class LocalChatApp:
 
                     asyncio.run(synthesize())
                     if not cancel_event.is_set():
-                        play_mp3_windows(
-                            audio_path,
-                            app=self,
-                            session_id=session_id,
-                            cancel_event=cancel_event,
-                        )
+                        if IS_MACOS:
+                            def track_process(process):
+                                if self.speech_session_id == session_id:
+                                    self.speech_process = process
+
+                            platform_support.play_audio_file_macos(
+                                audio_path,
+                                cancel_event=cancel_event,
+                                on_process=track_process,
+                            )
+                        else:
+                            play_mp3_windows(
+                                audio_path,
+                                app=self,
+                                session_id=session_id,
+                                cancel_event=cancel_event,
+                            )
                 finally:
                     try:
                         os.remove(audio_path)
                     except FileNotFoundError:
                         pass
+            elif IS_MACOS:
+                process = platform_support.start_macos_speech(voice_id)
+                if self.speech_session_id == session_id:
+                    self.speech_process = process
+                if cancel_event.is_set() and process.poll() is None:
+                    process.terminate()
+                try:
+                    stdout, stderr = process.communicate(
+                        input=text,
+                        timeout=max(60, len(text) // 8),
+                    )
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                    if not cancel_event.is_set():
+                        raise TimeoutError("The offline voice took too long to finish.")
+                finally:
+                    if self.speech_process is process:
+                        self.speech_process = None
+                if process.returncode and not cancel_event.is_set():
+                    raise RuntimeError(
+                        stderr.strip() or "macOS could not play this voice."
+                    )
             else:
                 script = (
                     "$ErrorActionPreference='Stop'; "
@@ -3395,23 +3493,11 @@ class LocalChatApp:
 
     @staticmethod
     def _find_ollama_executable():
-        executable = shutil.which("ollama")
-        if executable:
-            return executable
-        candidates = [
-            Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-            / "Programs"
-            / "Ollama"
-            / "ollama.exe",
-            Path(os.environ.get("ProgramFiles", "C:\\Program Files"))
-            / "Ollama"
-            / "ollama.exe",
-        ]
-        return next((str(path) for path in candidates if path.is_file()), None)
+        return platform_support.find_ollama_executable()
 
     def _open_ollama_download(self):
         try:
-            opened = webbrowser.open(OLLAMA_WINDOWS_DOWNLOAD_URL, new=2)
+            opened = webbrowser.open(OLLAMA_DOWNLOAD_URL, new=2)
         except (OSError, webbrowser.Error) as error:
             messagebox.showerror(
                 "Could not open Ollama download page",
@@ -3422,7 +3508,7 @@ class LocalChatApp:
         if not opened:
             messagebox.showerror(
                 "Could not open Ollama download page",
-                f"Open this page to install Ollama:\n{OLLAMA_WINDOWS_DOWNLOAD_URL}",
+                f"Open this page to install Ollama:\n{OLLAMA_DOWNLOAD_URL}",
                 parent=self.root,
             )
             return
@@ -3527,7 +3613,7 @@ class LocalChatApp:
 
         actions = tk.Frame(dialog, bg=COLORS["surface"])
         actions.pack(fill=tk.X, padx=18, pady=(0, 16))
-        tk.Button(
+        AppButton(
             actions,
             text="Cancel",
             command=dialog.destroy,
@@ -3546,7 +3632,7 @@ class LocalChatApp:
             dialog.destroy()
             self._begin_model_download(model_name)
 
-        tk.Button(
+        AppButton(
             actions,
             text="Download selected model",
             command=confirm_download,
@@ -3745,6 +3831,12 @@ class LocalChatApp:
             self.remove_attachment_button.pack_forget()
 
     def _toggle_dictation(self):
+        if not IS_WINDOWS:
+            self._set_connection_status(
+                "Dictate is Windows-only. On macOS press Fn twice to use system Dictation.",
+                "muted",
+            )
+            return
         if self.voice_mode == "dictate":
             self._stop_voice_capture()
             return
@@ -3754,6 +3846,28 @@ class LocalChatApp:
         self._start_voice_capture()
 
     def _launch_wispr_flow(self):
+        if not IS_WINDOWS:
+            if not IS_MACOS:
+                messagebox.showinfo(
+                    "Voice chat unavailable",
+                    "Voice chat uses Wispr Flow, which is supported on Windows and macOS.",
+                    parent=self.root,
+                )
+                return
+            opened, error_text = platform_support.open_macos_app("Wispr Flow")
+            if opened:
+                self._set_connection_status(
+                    "Wispr Flow opened. Focus the composer and use Flow's configured shortcut.",
+                    "green",
+                )
+            else:
+                messagebox.showerror(
+                    "Wispr Flow not found",
+                    "Install Wispr Flow for macOS from https://wisprflow.ai, "
+                    f"then press this button again.\n\n{error_text}",
+                    parent=self.root,
+                )
+            return
         local_appdata = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
         appdata = Path(os.environ.get("APPDATA", str(Path.home())))
         shortcut_paths = [
