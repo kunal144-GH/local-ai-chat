@@ -10,13 +10,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
+
+from app_paths import get_app_data_dir
 
 OLLAMA_API = "http://localhost:11434"
 
-BOT_CONFIG_DIR = (
-    Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "LocalAIChat"
-)
+BOT_CONFIG_DIR = get_app_data_dir()
 BOT_CONFIG_PATH = BOT_CONFIG_DIR / "bot_config.json"
 
 

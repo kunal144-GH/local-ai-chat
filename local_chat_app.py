@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -20,20 +21,29 @@ import urllib.request
 import uuid
 import wave
 import webbrowser
-import winsound
 import tkinter as tk
 from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+from app_paths import get_app_data_dir
 from chat_history import ChatHistoryError, ChatHistoryRepository, ChatHistoryStore
 from ollama_service import OllamaClient, OllamaGateway
 from spelling_service import OfflineSpellChecker
 
 
-UI_FONT_FAMILY = "JetBrains Mono"
+UI_FONT_FAMILY = "Menlo" if sys.platform == "darwin" else "JetBrains Mono"
 UI_FONT_PATH = Path(__file__).parent / "assets" / "JetBrainsMono[wght].ttf"
 DEFAULT_MODEL = "ornith-1.5-16k:latest"
+DEFAULT_OFFLINE_VOICE_LABEL = {
+    "darwin": "macOS default (offline)",
+    "win32": "Windows default (offline)",
+}.get(sys.platform, "Offline voice unavailable")
 ONLINE_VOICES = {
     "Aria · online": "en-US-AriaNeural",
     "Guy · online": "en-US-GuyNeural",
@@ -71,8 +81,8 @@ CONTEXT_MIN_K = 4
 CONTEXT_MAX_K = 128
 CONTEXT_STEP_K = 4
 APP_USER_MODEL_ID = "LocalAIChat.Desktop"
-APP_VERSION = "0.0.1"
-OLLAMA_WINDOWS_DOWNLOAD_URL = "https://ollama.com/download/windows"
+APP_VERSION = "0.0.2"
+OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 RECOMMENDED_OLLAMA_MODELS = (
     ("qwen2.5:0.5b", 2, 0.4),
     ("qwen2.5:1.5b", 4, 1.0),
@@ -521,6 +531,77 @@ def play_mp3_windows(path: str, app=None, session_id=None, cancel_event=None) ->
             app.speech_mci_alias = None
 
 
+def play_audio_file(path: str, app=None, session_id=None, cancel_event=None) -> None:
+    if sys.platform == "win32":
+        return play_mp3_windows(path, app, session_id, cancel_event)
+    if sys.platform != "darwin":
+        raise RuntimeError("Audio playback is supported only on Windows and macOS.")
+    if cancel_event is not None and cancel_event.is_set():
+        return
+
+    player = shutil.which("afplay")
+    if not player:
+        raise RuntimeError("The macOS audio player afplay could not be found.")
+    process = subprocess.Popen(
+        [player, path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if app is not None and app.speech_session_id == session_id:
+        app.speech_process = process
+    try:
+        while process.poll() is None:
+            if cancel_event is not None and cancel_event.wait(0.05):
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                break
+            if cancel_event is None:
+                time.sleep(0.05)
+        try:
+            _stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _stdout, stderr = process.communicate()
+        if process.returncode and not (
+            cancel_event is not None and cancel_event.is_set()
+        ):
+            raise RuntimeError(stderr.strip() or "macOS could not play the audio.")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if app is not None and app.speech_process is process:
+            app.speech_process = None
+
+
+def _play_wave_async(sound_path: Path) -> None:
+    if winsound is not None:
+        try:
+            winsound.PlaySound(
+                str(sound_path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            )
+        except (RuntimeError, OSError):
+            try:
+                winsound.MessageBeep(winsound.MB_OK)
+            except (RuntimeError, OSError):
+                pass
+    elif sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["afplay", str(sound_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as error:
+            logging.debug("Could not play audio effect: %s", error)
+
+
 class _SapiEvents:
     """COM event sink used by Windows' built-in speech recognizer."""
 
@@ -700,7 +781,7 @@ class LocalChatApp:
         self.dictation_stop = None
         self.voice_mode = None
         self.voice_session_id = None
-        self.offline_voice_ids = {"Windows default (offline)": ""}
+        self.offline_voice_ids = {DEFAULT_OFFLINE_VOICE_LABEL: ""}
         self.speech_busy = False
         self.speech_session_id = None
         self.speech_cancel_event = None
@@ -720,7 +801,7 @@ class LocalChatApp:
         self.model_load_pending = False
         self.model_download_name = None
 
-        app_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "LocalAIChat"
+        app_data = get_app_data_dir()
         self.history_path = app_data / "chats.json"
         self.history_store = (
             history_store
@@ -784,16 +865,7 @@ class LocalChatApp:
             return
         if self._slider_tick_player and self._slider_tick_player.play():
             return
-        try:
-            winsound.PlaySound(
-                str(sound_path),
-                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
-            )
-        except (RuntimeError, OSError):
-            try:
-                winsound.MessageBeep(winsound.MB_OK)
-            except (RuntimeError, OSError):
-                pass
+        _play_wave_async(sound_path)
 
     def _play_sound_effect(self, effect):
         if effect == "slider":
@@ -809,14 +881,7 @@ class LocalChatApp:
         sound_path = Path(__file__).parent / "assets" / file_name
         if not sound_path.is_file():
             return
-        flags = winsound.SND_FILENAME | winsound.SND_ASYNC
-        try:
-            winsound.PlaySound(str(sound_path), flags)
-        except (RuntimeError, OSError):
-            try:
-                winsound.MessageBeep(winsound.MB_OK)
-            except (RuntimeError, OSError):
-                pass
+        _play_wave_async(sound_path)
 
     def _configure_style(self):
         style = ttk.Style(self.root)
@@ -1387,11 +1452,11 @@ class LocalChatApp:
             fg=COLORS["muted"],
             bg=COLORS["surface"],
         ).pack(side=tk.LEFT, padx=(14, 5))
-        self.voice_var = tk.StringVar(value="Windows default (offline)")
+        self.voice_var = tk.StringVar(value=DEFAULT_OFFLINE_VOICE_LABEL)
         self.voice_box = ttk.Combobox(
             actions,
             textvariable=self.voice_var,
-            values=["Windows default (offline)", *ONLINE_VOICES.keys()],
+            values=[DEFAULT_OFFLINE_VOICE_LABEL, *ONLINE_VOICES.keys()],
             state="readonly",
             width=32,
             style="Local.TCombobox",
@@ -2731,7 +2796,7 @@ class LocalChatApp:
                     self.offline_voice_ids = (
                         dict(voices)
                         if voices
-                        else {"Windows default (offline)": ""}
+                        else {DEFAULT_OFFLINE_VOICE_LABEL: ""}
                     )
                     selected = self.voice_var.get()
                     choices = [*self.offline_voice_ids, *ONLINE_VOICES]
@@ -2784,7 +2849,7 @@ class LocalChatApp:
                         self._stop_voice_capture(session_id)
                         messagebox.showerror(
                             "Voice capture unavailable",
-                            "Windows speech recognition could not start. Check that a "
+                            "Speech recognition could not start. Check that a "
                             f"recognition language and microphone are configured.\n\n{error_text}",
                             parent=self.root,
                         )
@@ -3060,33 +3125,56 @@ class LocalChatApp:
 
     def _load_offline_voices_worker(self):
         try:
-            script = (
-                "$ErrorActionPreference='Stop'; "
-                "Add-Type -AssemblyName System.Speech; "
-                "$speaker=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "$names=@($speaker.GetInstalledVoices() | "
-                "Where-Object { $_.Enabled } | "
-                "ForEach-Object { $_.VoiceInfo.Name }); "
-                "ConvertTo-Json -InputObject $names -Compress; "
-                "$speaker.Dispose()"
-            )
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=True,
-            )
-            names = json.loads(result.stdout.strip() or "[]")
-            if isinstance(names, str):
-                names = [names]
+            if sys.platform == "darwin":
+                result = subprocess.run(
+                    ["say", "-v", "?"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    check=True,
+                )
+                names = []
+                for line in (result.stdout + "\n" + result.stderr).splitlines():
+                    voice_info = line.split("#", 1)[0].strip()
+                    match = re.match(
+                        r"(.+?)\s+[A-Za-z]{2}_[A-Za-z]{2}$", voice_info
+                    )
+                    if match:
+                        names.append(match.group(1).strip())
+            elif sys.platform == "win32":
+                script = (
+                    "$ErrorActionPreference='Stop'; "
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$speaker=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$names=@($speaker.GetInstalledVoices() | "
+                    "Where-Object { $_.Enabled } | "
+                    "ForEach-Object { $_.VoiceInfo.Name }); "
+                    "ConvertTo-Json -InputObject $names -Compress; "
+                    "$speaker.Dispose()"
+                )
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=True,
+                )
+                names = json.loads(result.stdout.strip() or "[]")
+                if isinstance(names, str):
+                    names = [names]
+            else:
+                self.ui_queue.put(("offline_voices", []))
+                return
+
             discovered = []
             seen = set()
             for voice_name in names:
-                name = str(voice_name).strip() or "Windows voice"
+                name = str(voice_name).strip() or "System voice"
                 label = f"Offline · {name}"
                 if label in seen:
                     label = f"{label} ({len(discovered) + 1})"
@@ -3175,6 +3263,42 @@ class LocalChatApp:
                 pass
         self._set_connection_status(status, color)
 
+    def _speak_with_macos(self, text, voice_id, session_id, cancel_event):
+        if cancel_event.is_set():
+            return
+        command = ["say"]
+        if voice_id:
+            command.extend(["-v", voice_id])
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if self.speech_session_id == session_id:
+            self.speech_process = process
+        try:
+            try:
+                _stdout, stderr = process.communicate(
+                    input=text,
+                    timeout=max(60, len(text) // 8),
+                )
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _stdout, stderr = process.communicate()
+                if not cancel_event.is_set():
+                    raise TimeoutError("The offline voice took too long to finish.")
+            if process.returncode and not cancel_event.is_set():
+                raise RuntimeError(
+                    stderr.strip() or "macOS could not play this voice."
+                )
+        finally:
+            if self.speech_process is process:
+                self.speech_process = None
+
     def _voice_response_worker(
         self, session_id, text, online, voice_id, cancel_event
     ):
@@ -3200,7 +3324,7 @@ class LocalChatApp:
 
                     asyncio.run(synthesize())
                     if not cancel_event.is_set():
-                        play_mp3_windows(
+                        play_audio_file(
                             audio_path,
                             app=self,
                             session_id=session_id,
@@ -3211,7 +3335,11 @@ class LocalChatApp:
                         os.remove(audio_path)
                     except FileNotFoundError:
                         pass
-            else:
+            elif sys.platform == "darwin":
+                self._speak_with_macos(
+                    text, voice_id, session_id, cancel_event
+                )
+            elif sys.platform == "win32":
                 script = (
                     "$ErrorActionPreference='Stop'; "
                     "try { "
@@ -3257,6 +3385,8 @@ class LocalChatApp:
                     raise RuntimeError(
                         stderr.strip() or "Windows could not play this voice."
                     )
+            else:
+                raise RuntimeError("Offline speech is supported only on Windows and macOS.")
             self.ui_queue.put(
                 ("speech_done", session_id, cancel_event.is_set())
             )
@@ -3398,20 +3528,27 @@ class LocalChatApp:
         executable = shutil.which("ollama")
         if executable:
             return executable
-        candidates = [
-            Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-            / "Programs"
-            / "Ollama"
-            / "ollama.exe",
-            Path(os.environ.get("ProgramFiles", "C:\\Program Files"))
-            / "Ollama"
-            / "ollama.exe",
-        ]
+        if sys.platform == "darwin":
+            candidates = [
+                Path("/Applications/Ollama.app/Contents/Resources/ollama")
+            ]
+        elif sys.platform == "win32":
+            candidates = [
+                Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+                / "Programs"
+                / "Ollama"
+                / "ollama.exe",
+                Path(os.environ.get("ProgramFiles", "C:\\Program Files"))
+                / "Ollama"
+                / "ollama.exe",
+            ]
+        else:
+            candidates = []
         return next((str(path) for path in candidates if path.is_file()), None)
 
     def _open_ollama_download(self):
         try:
-            opened = webbrowser.open(OLLAMA_WINDOWS_DOWNLOAD_URL, new=2)
+            opened = webbrowser.open(OLLAMA_DOWNLOAD_URL, new=2)
         except (OSError, webbrowser.Error) as error:
             messagebox.showerror(
                 "Could not open Ollama download page",
@@ -3422,7 +3559,7 @@ class LocalChatApp:
         if not opened:
             messagebox.showerror(
                 "Could not open Ollama download page",
-                f"Open this page to install Ollama:\n{OLLAMA_WINDOWS_DOWNLOAD_URL}",
+                f"Open this page to install Ollama:\n{OLLAMA_DOWNLOAD_URL}",
                 parent=self.root,
             )
             return
@@ -3745,6 +3882,13 @@ class LocalChatApp:
             self.remove_attachment_button.pack_forget()
 
     def _toggle_dictation(self):
+        if sys.platform == "darwin":
+            self._set_connection_status(
+                "Use macOS Dictation while the composer is focused. "
+                "Configure its shortcut in System Settings > Keyboard > Dictation.",
+                "muted",
+            )
+            return
         if self.voice_mode == "dictate":
             self._stop_voice_capture()
             return
@@ -3754,6 +3898,29 @@ class LocalChatApp:
         self._start_voice_capture()
 
     def _launch_wispr_flow(self):
+        if sys.platform == "darwin":
+            try:
+                subprocess.run(
+                    ["open", "-a", "Wispr Flow"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                messagebox.showerror(
+                    "Wispr Flow not found",
+                    "Install Wispr Flow for macOS, then press this button again.\n\n"
+                    f"{error}",
+                    parent=self.root,
+                )
+                return
+            self._set_connection_status(
+                "Wispr Flow opened. Focus the composer and use Flow's configured shortcut.",
+                "green",
+            )
+            return
+
         local_appdata = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
         appdata = Path(os.environ.get("APPDATA", str(Path.home())))
         shortcut_paths = [
